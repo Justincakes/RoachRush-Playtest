@@ -1,0 +1,67 @@
+name: Deploy Roach Rush playtest
+on:
+  push:
+    branches: [main]
+    paths: [playtest.zip, .github/workflows/deploy.yml]
+  workflow_dispatch:
+permissions:
+  contents: read
+  pages: read
+concurrency:
+  group: pages
+  cancel-in-progress: false
+jobs:
+  package:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - name: Validate and extract compiled WebGL archive
+        run: |
+          python3 - <<'PY'
+          import gzip, pathlib, stat, zipfile
+          root = pathlib.Path('site')
+          root.mkdir()
+          with zipfile.ZipFile('playtest.zip') as archive:
+              names = set()
+              for entry in archive.infolist():
+                  p = pathlib.PurePosixPath(entry.filename)
+                  assert not p.is_absolute() and '..' not in p.parts and chr(92) not in entry.filename, entry.filename
+                  assert not stat.S_ISLNK(entry.external_attr >> 16), entry.filename
+                  assert p.parts[0] in {'Build', 'TemplateData', 'StreamingAssets'} or entry.filename == 'index.html', entry.filename
+                  assert not any('donotship' in x.lower() or 'dontship' in x.lower() for x in p.parts), entry.filename
+                  assert p.suffix.lower() not in {'.cs', '.pdb', '.map', '.pem', '.key'}, entry.filename
+                  assert entry.filename not in names, entry.filename
+                  names.add(entry.filename)
+              assert 'index.html' in names
+              assert archive.testzip() is None
+              archive.extractall(root)
+          assert len(list((root/'Build').glob('*.loader.js'))) == 1
+          payloads = sorted((root/'Build').glob('*.unityweb'))
+          assert len(payloads) >= 3 and not list((root/'Build').glob('*.br'))
+          for payload in payloads:
+              with gzip.open(payload, 'rb') as data:
+                  while data.read(1024*1024): pass
+          assert 'rr-web-layout-v2' in (root/'index.html').read_text(encoding='utf-8-sig')
+          (root/'.nojekyll').touch()
+          print('Verified portable compiled WebGL files:', len(names))
+          PY
+      - uses: actions/configure-pages@v5
+      - uses: actions/upload-pages-artifact@v4
+        with:
+          path: site
+  deploy:
+    if: github.ref == 'refs/heads/main'
+    needs: package
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Deploy verified static player
+        id: deployment
+        uses: actions/deploy-pages@v4
